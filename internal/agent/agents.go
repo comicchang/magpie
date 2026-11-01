@@ -283,6 +283,7 @@ func onMachine(home, cfg string) []*Agent {
 		snow(home),
 		alma(),
 		cindy(),
+		cherry(),
 		aionui(),
 		lody(home),
 	}, append(ompProfiles(home), qwenpawAgents(home)...)...)
