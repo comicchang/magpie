@@ -2,20 +2,23 @@ package agent
 
 // Cherry Studio (an Electron desktop app for chats and agents) keeps its
 // model providers in its own database, so there is nothing for magpie to
-// write there. It takes a new one through its provider-import link, which
-// the user confirms in Cherry Studio:
+// write there. It takes a new one through its own provider-import link,
+// which the user confirms in Cherry Studio (handlers/providersImport.ts:
+// the link lands in its renderer, a popup says what it would add, and on
+// the user's yes the provider is created or updated with the key added):
 //
-//	cherrystudio://provider/import?v=1&data=<base64url of the provider's JSON>
+//	cherrystudio://providers/api-keys?v=1&data=<base64 of the provider's JSON>
 //
-// So magpie's row is the link, magpie as one custom provider with an
-// endpoint for each protocol Cherry Studio speaks, and whether Cherry
-// Studio has it already, read from its database and never written.
+// So magpie's row is the link, magpie as one custom OpenAI provider at the
+// gateway's /v1, and whether Cherry Studio has it already, read from its
+// database and never written.
 
 import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -27,46 +30,34 @@ import (
 )
 
 // CherryScheme begins every Cherry Studio import link.
-const CherryScheme = "cherrystudio://provider/import?"
-
-// cherryEndpoint is one protocol of the provider a link adds, with the
-// base URL each client of the protocol is given (Cherry Studio appends the
-// protocol's own path to it) and where its model list is asked.
-type cherryEndpoint struct {
-	Protocol  string `json:"protocol"`
-	BaseURL   string `json:"baseUrl"`
-	ModelsURL string `json:"modelsUrl"`
-}
+const CherryScheme = "cherrystudio://providers/api-keys?"
 
 // CherryLink is the link that adds the gateway at url to Cherry Studio as
 // the provider Magpie, keyed so that its requests are counted as Cherry
-// Studio's. The base URLs follow the link spec Cherry Studio's import
-// takes: the OpenAI and Anthropic clients get the gateway's /v1 (the
-// Anthropic one appends /messages to it), the Google client /v1beta, and
-// every protocol reads the same /v1/models. Whether each protocol lands
-// as sent is checked in Cherry Studio itself (UNVERIFIED here: the import
-// has been read from Cherry Studio's source, not tried end to end).
-func CherryLink(url string) string {
-	v1 := url + "/v1"
-	models := v1 + "/models"
+// Studio's. The payload is Cherry Studio's own import schema, one custom
+// OpenAI provider at the gateway's /v1 — an OpenAI client appends
+// /chat/completions to it. Should Cherry Studio one day take several
+// endpoints in this payload, a link could carry one per protocol, each
+// with the base URL its client is given and /v1/models as its model list:
+// Chat Completions and Responses at /v1, Anthropic Messages at /v1 (its
+// client there appends /messages), Google Generate Content at /v1beta.
+// The data parameter is standard base64, percent-encoded: the reader
+// takes its search raw and turns _ and - back to / and + itself, which
+// standard base64 never meets, and a + of it left bare would be read as
+// a space (URLSearchParams).
+func CherryLink(base string) string {
 	payload := struct {
-		Kind      string           `json:"kind"`
-		Name      string           `json:"name"`
-		ID        string           `json:"id"`
-		Auth      map[string]any   `json:"auth"`
-		Endpoints []cherryEndpoint `json:"endpoints"`
+		ID      string `json:"id"`
+		BaseURL string `json:"baseUrl"`
+		APIKey  string `json:"apiKey"`
+		Name    string `json:"name"`
+		Type    string `json:"type"`
 	}{
-		Kind: "custom", Name: "Magpie", ID: magpieID,
-		Auth: map[string]any{"method": "apiKey", "apiKey": agentKeyAt("cherry", url)},
-		Endpoints: []cherryEndpoint{
-			{"openai-chat-completions", v1, models},
-			{"openai-responses", v1, models},
-			{"anthropic-messages", v1, models},
-			{"google-generate-content", url + "/v1beta", models},
-		},
+		ID: magpieID, BaseURL: base + "/v1", APIKey: agentKeyAt("cherry", base),
+		Name: "Magpie", Type: "openai",
 	}
 	b, _ := json.Marshal(payload)
-	return CherryScheme + "v=1&data=" + base64.RawURLEncoding.EncodeToString(b)
+	return CherryScheme + "v=1&data=" + url.QueryEscape(base64.StdEncoding.EncodeToString(b))
 }
 
 // cherryDB is the database Cherry Studio keeps its providers in

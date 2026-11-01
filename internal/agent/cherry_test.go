@@ -4,63 +4,83 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestCherryLink(t *testing.T) {
-	link := CherryLink("http://127.0.0.1:3425")
-	data, ok := strings.CutPrefix(link, CherryScheme+"v=1&data=")
+// cherryHandlerData reads the data parameter the way Cherry Studio's
+// providersImport handler does: its search raw, _ and - turned back to +
+// and / (as its replaceAll does, a no-op on standard base64), then base64.
+func cherryHandlerData(t *testing.T, link string) []byte {
+	t.Helper()
+	raw, ok := strings.CutPrefix(link, CherryScheme)
 	if !ok {
 		t.Fatalf("link = %s", link)
 	}
-	if strings.ContainsAny(data, "=+/") {
-		t.Fatalf("data isn't base64url without padding: %s", data)
-	}
-	b, err := base64.RawURLEncoding.DecodeString(data)
+	v, err := url.ParseQuery(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if v.Get("v") != "1" || len(v) != 2 {
+		t.Fatalf("query = %v", v)
+	}
+	data := strings.NewReplacer("_", "+", "-", "/").Replace(v.Get("data"))
+	b, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestCherryLink(t *testing.T) {
+	link := CherryLink("http://127.0.0.1:3425")
+	if !strings.HasPrefix(link, "cherrystudio://providers/api-keys?v=1&data=") {
+		t.Fatalf("link = %s", link)
+	}
+	b := cherryHandlerData(t, link)
 	var p struct {
-		Kind      string `json:"kind"`
-		Name      string `json:"name"`
-		ID        string `json:"id"`
-		Auth      struct {
-			Method string `json:"method"`
-			APIKey string `json:"apiKey"`
-		} `json:"auth"`
-		Endpoints []struct {
-			Protocol  string `json:"protocol"`
-			BaseURL   string `json:"baseUrl"`
-			ModelsURL string `json:"modelsUrl"`
-		} `json:"endpoints"`
+		ID      string `json:"id"`
+		BaseURL string `json:"baseUrl"`
+		APIKey  string `json:"apiKey"`
+		Name    string `json:"name"`
+		Type    string `json:"type"`
 	}
 	if err := json.Unmarshal(b, &p); err != nil {
 		t.Fatal(err)
 	}
-	if p.Kind != "custom" || p.Name != "Magpie" || p.ID != "magpie" || p.Auth.Method != "apiKey" || p.Auth.APIKey != "magpie-cherry" || len(p.Endpoints) != 4 {
+	if p.ID != "magpie" || p.BaseURL != "http://127.0.0.1:3425/v1" || p.APIKey != "magpie-cherry" || p.Name != "Magpie" || p.Type != "openai" {
 		t.Fatalf("payload = %+v", p)
 	}
-	want := map[string]string{
-		"openai-chat-completions":  "http://127.0.0.1:3425/v1",
-		"openai-responses":         "http://127.0.0.1:3425/v1",
-		"anthropic-messages":       "http://127.0.0.1:3425/v1",
-		"google-generate-content":  "http://127.0.0.1:3425/v1beta",
+	// the data parameter is percent-encoded standard base64: a + of it
+	// never reads as a space, and the handler's own _/- unescaping never
+	// meets it
+	data := link[strings.Index(link, "data=")+len("data="):]
+	if strings.ContainsAny(data, " +-_") {
+		t.Fatalf("data parameter holds %q, want percent-encoded standard base64", data)
 	}
-	for _, e := range p.Endpoints {
-		if want[e.Protocol] != e.BaseURL || e.ModelsURL != "http://127.0.0.1:3425/v1/models" {
-			t.Fatalf("endpoint %+v, want baseUrl %s and the same /v1/models", e, want[e.Protocol])
-		}
-		delete(want, e.Protocol)
+}
+
+// A payload whose base64 holds + and / (a longer gateway address makes
+// one) survives the reader: the percent-encoded data parameter decodes
+// back to the same JSON through the handler's own steps.
+func TestCherryLinkRoundTripsPlusAndSlash(t *testing.T) {
+	link := CherryLink("http://192.168.1.20:34251")
+	data := link[strings.Index(link, "data=")+len("data="):]
+	if !strings.ContainsAny(data, "%2F%2B") {
+		t.Skip("the payload's base64 happens to hold neither / nor +")
 	}
-	if len(want) != 0 {
-		t.Fatalf("endpoints missing %v", want)
+	b := cherryHandlerData(t, link)
+	var p struct {
+		BaseURL string `json:"baseUrl"`
 	}
-	// a gateway URL a caller spelled with a trailing slash keeps its /v1
-	if e := CherryLink("http://127.0.0.1:3425/"); e == link {
-		t.Fatal("a trailing slash went into the endpoints untouched")
+	if err := json.Unmarshal(b, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.BaseURL != "http://192.168.1.20:34251/v1" {
+		t.Fatalf("base URL %q", p.BaseURL)
 	}
 }
 
@@ -93,14 +113,14 @@ func TestCherryHas(t *testing.T) {
 	}
 	// a provider of another gateway's address isn't magpie's either
 	if _, err := db.Exec(`INSERT INTO user_provider (provider_id, name, endpoint_configs, order_key, created_at, updated_at)
-		VALUES ('p2', 'Mine', '{"anthropic-messages":{"baseUrl":"http://127.0.0.1:3426/v1"}}', 'a1', 1, 1)`); err != nil {
+		VALUES ('p2', 'Mine', '{"openai-chat-completions":{"baseUrl":"http://127.0.0.1:3426/v1"}}', 'a1', 1, 1)`); err != nil {
 		t.Fatal(err)
 	}
 	if has, known := cherryHas(path, gw); has || !known {
 		t.Fatal("another gateway's provider counted as magpie")
 	}
 	if _, err := db.Exec(`INSERT INTO user_provider (provider_id, name, endpoint_configs, order_key, created_at, updated_at)
-		VALUES ('magpie', 'Magpie', '{"openai-chat-completions":{"baseUrl":"` + gw + `/v1"},"google-generate-content":{"baseUrl":"` + gw + `/v1beta"}}', 'a2', 1, 1)`); err != nil {
+		VALUES ('magpie', 'Magpie', '{"openai-chat-completions":{"baseUrl":"` + gw + `/v1"}}', 'a2', 1, 1)`); err != nil {
 		t.Fatal(err)
 	}
 	if has, known := cherryHas(path, gw); !has || !known {
