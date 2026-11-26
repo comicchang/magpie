@@ -13,12 +13,14 @@ import (
 // magpie), an Ollama on the NAS — is reached directly, whatever proxy the
 // settings, the environment or the system name (#982: a Remote magpie at
 // a LAN name was asked through the Mac's proxy, which answered 502 Bad
-// Gateway, and its model list never came). A proxy is for reaching
-// vendors; one elsewhere can't reach the user's network, and one on this
-// computer would only go there directly itself. A provider's own proxy
-// (With) is still taken as it is: that one was set for it. The plugin
-// host applies the same rule to plugins' requests (onLAN in
-// internal/plugin/host.js, #1572): a change here is made there too.
+// Gateway, and its model list never came), unless the user turns ProxyLAN
+// on (#1139: corporate or VPN private-IP endpoints only reachable through
+// the proxy). A proxy is for reaching vendors; one elsewhere can't reach
+// the user's network, and one on this computer would only go there
+// directly itself. A provider's own proxy (With) is still taken as it is:
+// that one was set for it. The plugin host applies the same rule to
+// plugins' requests (onLAN in internal/plugin/host.js, #1572): a change
+// here is made there too.
 
 // lanLookup resolves a name to its addresses; tests replace it.
 var lanLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
@@ -45,8 +47,10 @@ type lanSeen struct {
 
 // onLAN reports whether host is on the user's own network: a private,
 // link-local or carrier-grade NAT (Tailscale's 100.64/10) address, a
-// .local name, or a name every address of which is one of those. A name
-// that doesn't resolve is not.
+// .local name, or a name every address of which is one of those and not
+// solely loopback (#1139: a local or proxy DNS resolver that maps a
+// vendor domain to 127.0.0.1/::1 must not bypass the proxy). A name that
+// doesn't resolve is not.
 func onLAN(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if host == "" {
@@ -68,10 +72,17 @@ func onLAN(host string) bool {
 	addrs, err := lanLookup(ctx, host)
 	cancel()
 	lan := err == nil && len(addrs) > 0
+	allLoopback := true
 	for _, a := range addrs {
 		if !lanIP(a.IP) {
 			lan = false
 		}
+		if !a.IP.IsLoopback() {
+			allLoopback = false
+		}
+	}
+	if allLoopback {
+		lan = false
 	}
 	lanCache.Lock()
 	if len(lanCache.m) >= 256 {

@@ -448,6 +448,7 @@ const globalProxy = {
     .map((s) => s.trim().toLowerCase().replace(/^\*?\./, ""))
     .filter(Boolean),
 }
+const proxyLAN = process.env.MAGPIE_PROXY_LAN === "1"
 
 function hostOf(input) {
   try {
@@ -459,6 +460,7 @@ function hostOf(input) {
 }
 
 function loopback(host) {
+  host = host.toLowerCase().replace(/\.$/, "")
   return host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\./.test(host)
 }
 
@@ -508,10 +510,18 @@ function lanIP(s) {
   return (b[0] & 0xfe) === 0xfc || (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) || b.every((x, i) => x === (i === 15 ? 1 : 0))
 }
 
+// loopbackIP is net.IP.IsLoopback: 127.0.0.0/8 (including ::ffff:127.0.0.0/104) or ::1.
+function loopbackIP(s) {
+  const b = ipBytes(s)
+  if (!b) return false
+  if (b.slice(0, 10).every((x) => x === 0) && b[10] === 0xff && b[11] === 0xff) return b[12] === 127
+  return b.every((x, i) => x === (i === 15 ? 1 : 0))
+}
+
 // onLAN is netproxy.onLAN: whether host is on the user's own network — an
 // address lanIP takes, a .local name, or a name every address of which is
-// one of those. A name that doesn't resolve here (in lanWait) is not: the
-// proxy is what reaches it.
+// one of those and not solely loopback (#1139). A name that doesn't resolve
+// here (in lanWait) is not: the proxy is what reaches it.
 function onLAN(host) {
   host = host.toLowerCase().replace(/\.$/, "")
   if (!host) return Promise.resolve(false)
@@ -522,7 +532,7 @@ function onLAN(host) {
   let timer
   const lan = Promise.race([
     dns.promises.lookup(host, { all: true, verbatim: true }).then(
-      (as) => as.length > 0 && as.every((a) => lanIP(a.address)),
+      (as) => as.length > 0 && as.every((a) => lanIP(a.address)) && as.some((a) => !loopbackIP(a.address)),
       () => false,
     ),
     new Promise((r) => (timer = setTimeout(() => r(false), lanWait))),
@@ -549,7 +559,7 @@ function proxyOf(input) {
 // proxyFor is the proxy a fetch of input goes through, "" for none.
 async function proxyFor(input) {
   const { p, global, host } = proxyOf(input)
-  return global && (await onLAN(host)) ? "" : p
+  return global && !proxyLAN && (await onLAN(host)) ? "" : p
 }
 
 // reach is what a check's fetches came to: whether one got an answer, and
@@ -832,7 +842,7 @@ http2.connect = function connect(authority, options, listener) {
   const port = Number(u.port || (u.protocol === "http:" ? 80 : 443))
   // the session is returned now, and its connection made once it is known
   // whether host is on the user's own network (direct) or not (the proxy)
-  const raw = tunnel(global ? onLAN(host).then((lan) => (lan ? "" : p)) : p, host, port)
+  const raw = tunnel(global && !proxyLAN ? onLAN(host).then((lan) => (lan ? "" : p)) : p, host, port)
   const createConnection = () =>
     u.protocol === "http:" ? raw : tls.connect({ ...options, socket: raw, servername: options?.servername || (net.isIP(host) ? undefined : host), ALPNProtocols: ["h2"] })
   const session = h2connect.call(this, authority, { ...options, createConnection }, listener)

@@ -422,3 +422,25 @@ func TestRedactModelDirIsNotASettingsSave(t *testing.T) {
 		t.Errorf("a save changed the models folder: %q", in.RedactModelDir)
 	}
 }
+
+func TestProxyLANKeptUnlessSent(t *testing.T) {
+	home(t)
+	if _, _, err := Apply([]byte(`{"proxyLAN":true}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if !settings.Load().ProxyLAN {
+		t.Fatal("proxyLAN did not save")
+	}
+	if _, _, err := Apply([]byte(`{"theme":"dark"}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if !settings.Load().ProxyLAN {
+		t.Fatal("proxyLAN was cleared by a save that did not send it")
+	}
+	if _, _, err := Apply([]byte(`{"proxyLAN":false}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if settings.Load().ProxyLAN {
+		t.Fatal("proxyLAN did not turn off")
+	}
+}

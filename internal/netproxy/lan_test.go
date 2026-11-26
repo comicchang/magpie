@@ -108,3 +108,77 @@ func TestLANModelListNotThroughProxy(t *testing.T) {
 		t.Fatalf("not the other magpie's list: %s", b)
 	}
 }
+
+// #1139: a name whose local DNS answers only loopback (e.g. a proxy DNS stub
+// or local resolver returning 127.0.0.1/::1 for an external vendor) must
+// still go through the global proxy instead of being mistaken for a LAN host.
+// Explicit localhost names (including trailing dot) and literal loopback IPs
+// still stay direct.
+func TestLoopbackResolvedNameGoesThroughTheProxy(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := settings.Save(settings.Settings{Proxy: "127.0.0.1:7890"}); err != nil {
+		t.Fatal(err)
+	}
+	stubLookup(t, map[string]string{
+		"api.vendor.example":  "127.0.0.1",
+		"ipv6.vendor.example": "::1",
+		"server.lan":          "192.168.131.20",
+	})
+	req := func(host string) *http.Request {
+		return &http.Request{URL: &url.URL{Scheme: "https", Host: host}}
+	}
+	for _, h := range []string{"api.vendor.example", "ipv6.vendor.example"} {
+		if p, err := Func(req(h)); err != nil || p == nil || p.Host != "127.0.0.1:7890" {
+			t.Errorf("%s: got (%v, %v), want proxy 127.0.0.1:7890", h, p, err)
+		}
+	}
+	for _, h := range []string{"localhost:3425", "localhost.:3425", "sub.localhost:3425", "127.0.0.1:3425", "[::1]:3425", "server.lan:3425"} {
+		if p, err := Func(req(h)); err != nil || p != nil {
+			t.Errorf("%s: got (%v, %v), want direct", h, p, err)
+		}
+	}
+}
+
+// #1139: when ProxyLAN is on, private/link-local/.local/CGNAT hosts go
+// through the global proxy (e.g. corporate or VPN relays only reachable via
+// the proxy), while loopback and an explicit per-provider "direct" choice
+// still bypass it. Watch reports the toggle so idle connections drop.
+func TestProxyLANSendsPrivateEndpointsThroughProxy(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := settings.Save(settings.Settings{Proxy: "127.0.0.1:7890", ProxyLAN: false}); err != nil {
+		t.Fatal(err)
+	}
+	moved := Watch()
+	if moved() {
+		t.Fatal("first Watch call reported moved")
+	}
+	if err := settings.Save(settings.Settings{Proxy: "127.0.0.1:7890", ProxyLAN: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !moved() {
+		t.Fatal("Watch did not report ProxyLAN toggle")
+	}
+	if moved() {
+		t.Fatal("Watch reported moved without further change")
+	}
+	stubLookup(t, map[string]string{
+		"server.lan":          "192.168.131.20",
+		"nas.tail1234.ts.net": "100.101.102.103",
+	})
+	req := func(host, choice string) *http.Request {
+		return (&http.Request{URL: &url.URL{Scheme: "http", Host: host}}).WithContext(With(context.Background(), choice))
+	}
+	for _, h := range []string{"10.0.0.5:3425", "172.20.1.1:8080", "192.168.131.20:3425", "169.254.1.1:8080", "100.101.102.103:3425", "[fd7a:115c:a1e0::1]:3425", "server.lan:3425", "nas.tail1234.ts.net:3425", "mac-mini.local:3425"} {
+		if p, err := Func(req(h, "")); err != nil || p == nil || p.Host != "127.0.0.1:7890" {
+			t.Errorf("%s with ProxyLAN: got (%v, %v), want proxy 127.0.0.1:7890", h, p, err)
+		}
+	}
+	for _, h := range []string{"localhost:3425", "localhost.:3425", "127.0.0.1:3425", "[::1]:3425"} {
+		if p, err := Func(req(h, "")); err != nil || p != nil {
+			t.Errorf("%s with ProxyLAN: got (%v, %v), want direct loopback", h, p, err)
+		}
+	}
+	if p, err := Func(req("10.0.0.5:3425", "direct")); err != nil || p != nil {
+		t.Errorf("provider direct choice with ProxyLAN: got (%v, %v), want direct", p, err)
+	}
+}

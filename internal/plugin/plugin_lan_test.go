@@ -22,6 +22,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // lanAddr is a private IPv4 address of this computer: one on the user's
@@ -231,5 +233,85 @@ func TestPluginLeavesTheUserNetworkDirect(t *testing.T) {
 	}
 	if proxied(ip.String()) {
 		t.Fatalf("the proxy was asked for a host on the user's own network: %v", asked())
+	}
+}
+
+// #1139: when settings.ProxyLAN is on, plugin fetches (HTTP, HTTPS and
+// HTTP/2) to private/LAN addresses go through the global proxy instead of
+// bypassing it automatically, and toggling ProxyLAN restarts a running host
+// so the change takes effect without restarting magpie. Loopback stays direct.
+func TestPluginProxyLANOptOut(t *testing.T) {
+	ip := lanAddr(t)
+	sandbox(t)
+	prev := proxyLookEvery
+	proxyLookEvery = 0
+	t.Cleanup(func() { proxyLookEvery = prev })
+	for _, k := range []string{"NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy", "https_proxy", "http_proxy", "FAKE_H2"} {
+		t.Setenv(k, "")
+	}
+	proxy, asked := askedProxy(t)
+	t.Setenv("HTTPS_PROXY", proxy)
+	t.Setenv("HTTP_PROXY", proxy)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "lan %s %s", r.Proto, r.URL.Path)
+	})
+	listen := func() net.Listener {
+		ln, err := net.Listen("tcp", net.JoinHostPort(ip.String(), "0"))
+		if err != nil {
+			t.Skip("can't listen on", ip, err)
+		}
+		return ln
+	}
+	plain := httptest.NewUnstartedServer(handler)
+	plain.Listener.Close()
+	plain.Listener = listen()
+	plain.Start()
+	defer plain.Close()
+	local := httptest.NewServer(handler)
+	defer local.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	abs, _ := filepath.Abs("testdata/fake/index.js")
+	if _, err := Add(ctx, abs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Providers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := APIKey(ctx, "fakeco", 0, nil, "k1", NewAccount); err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(u string) (int, string) {
+		fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		res, err := Fetch(fctx, FetchRequest{Provider: "fakeco", Model: "fake-1", NPM: "@ai-sdk/openai-compatible",
+			URL: u, Method: "POST", Body: []byte(`{}`)})
+		if err != nil {
+			return 0, err.Error()
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return res.StatusCode, string(b)
+	}
+
+	// ProxyLAN off (default): private IP goes direct.
+	if code, b := fetch(plain.URL + "/v1/chat/completions"); code != 200 || b != "lan HTTP/1.1 /v1/chat/completions" {
+		t.Fatalf("default direct: %d %q (asked %v)", code, b, asked())
+	}
+
+	// Turn ProxyLAN on: proxyMoved replaces the host and private IP goes via proxy.
+	if err := settings.Save(settings.Settings{ProxyLAN: true}); err != nil {
+		t.Fatal(err)
+	}
+	want := "proxy " + plain.URL + "/v1/chat/completions"
+	if code, b := fetch(plain.URL + "/v1/chat/completions"); code != 200 || b != want {
+		t.Fatalf("ProxyLAN on: got %d %q, want 200 %q (asked %v)", code, b, want, asked())
+	}
+	// Loopback still stays direct even with ProxyLAN on.
+	_, port, _ := net.SplitHostPort(local.Listener.Addr().String())
+	if code, b := fetch("http://localhost.:" + port + "/v1/chat/completions"); code != 200 || b != "lan HTTP/1.1 /v1/chat/completions" {
+		t.Fatalf("loopback with ProxyLAN on: got %d %q, want direct (asked %v)", code, b, asked())
 	}
 }

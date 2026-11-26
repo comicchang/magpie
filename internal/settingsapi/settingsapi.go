@@ -37,7 +37,7 @@ var Keys = []string{
 	// usage and alerts
 	"currency", "totalCurrency", "trayCurrency", "chineseUnits", "inUncached", "dayStart", "timeZone", "usageAlert", "balanceAlert", "resetReminder", "turnDoneAlert", "maskAlert",
 	// network
-	"proxy", "pluginProxy", "updateProxy", "updateSource",
+	"proxy", "proxyLAN", "pluginProxy", "updateProxy", "updateSource",
 	// privacy
 	"redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape",
 	"hideRequestText", "noStats", "noUsageStats", "otel",
@@ -305,6 +305,10 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// left out (JonahFu on X)
 	if _, sent := fields["inUncached"]; !sent {
 		in.InUncached = cur.InUncached
+	}
+	// nor whether private/LAN hosts go through the global proxy (#1139)
+	if _, sent := fields["proxyLAN"]; !sent {
+		in.ProxyLAN = cur.ProxyLAN
 	}
 	in.AgentOrder, in.AgentsHidden, in.AgentsShown, in.AgentsHere = cur.AgentOrder, cur.AgentsHidden, cur.AgentsShown, cur.AgentsHere
 	in.Window, in.WindowMaximised, in.WindowAt = cur.Window, cur.WindowMaximised, cur.WindowAt // the window's own, as it was last resized and moved

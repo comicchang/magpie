@@ -95,7 +95,7 @@ func ForRequest(req *http.Request) (p *url.URL, configured bool, err error) {
 	}
 	c := strings.TrimSpace(settings.Shared().Proxy)
 	p, err = forURL(req.URL, c)
-	if p != nil && onLAN(req.URL.Hostname()) {
+	if p != nil && !settings.Shared().ProxyLAN && onLAN(req.URL.Hostname()) {
 		return nil, false, nil
 	}
 	if p == nil {
@@ -335,14 +335,16 @@ func (d *dispatch) send(req *http.Request) (*http.Response, error) {
 func Watch() func() bool {
 	var mu sync.Mutex
 	var proxy string
+	var proxyLAN bool
 	var seen bool
 	return func() bool {
 		// Shared, not Load: this runs on every request
-		now := Resolve(settings.Shared().Proxy)
+		s := settings.Shared()
+		now, nowLAN := Resolve(s.Proxy), s.ProxyLAN
 		mu.Lock()
 		defer mu.Unlock()
-		moved := seen && proxy != now
-		proxy, seen = now, true
+		moved := seen && (proxy != now || proxyLAN != nowLAN)
+		proxy, proxyLAN, seen = now, nowLAN, true
 		return moved
 	}
 }
@@ -810,6 +812,7 @@ func refreshSystem(done chan struct{}) {
 }
 
 func loopback(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
