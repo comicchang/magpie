@@ -37,7 +37,7 @@ var Keys = []string{
 	// usage and alerts
 	"currency", "totalCurrency", "trayCurrency", "chineseUnits", "inUncached", "dayStart", "timeZone", "usageAlert", "balanceAlert", "resetReminder", "turnDoneAlert", "maskAlert",
 	// network
-	"proxy", "proxyLAN", "pluginProxy", "updateProxy", "updateSource",
+	"proxy", "noProxy", "pluginProxy", "updateProxy", "updateSource",
 	// privacy
 	"redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape",
 	"hideRequestText", "noStats", "noUsageStats", "otel",
@@ -306,9 +306,9 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["inUncached"]; !sent {
 		in.InUncached = cur.InUncached
 	}
-	// nor whether private/LAN hosts go through the global proxy (#1139)
-	if _, sent := fields["proxyLAN"]; !sent {
-		in.ProxyLAN = cur.ProxyLAN
+	// nor which hosts bypass the global proxy (#1139)
+	if _, sent := fields["noProxy"]; !sent {
+		in.NoProxy = cur.NoProxy
 	}
 	in.AgentOrder, in.AgentsHidden, in.AgentsShown, in.AgentsHere = cur.AgentOrder, cur.AgentsHidden, cur.AgentsShown, cur.AgentsHere
 	in.Window, in.WindowMaximised, in.WindowAt = cur.Window, cur.WindowMaximised, cur.WindowAt // the window's own, as it was last resized and moved
@@ -351,6 +351,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.RouterNoCode = cur.RouterNoCode           // set on its own (the Library's servers/hub-code)
 	in.GitHubToken = cur.GitHubToken             // set on its own (github-token), never sent to the page
 	in.ProxyCustom = cur.ProxyCustom             // set by settings.Save from the proxy, never by the page
+	in.NoProxyCustom = cur.NoProxyCustom         // set by settings.Save from noProxy, never by the page
 	in.PluginProxyCustom = cur.PluginProxyCustom // and plugin downloads' from theirs
 	in.UpdateProxyCustom = cur.UpdateProxyCustom // and updates'
 	in.ProxyNames = cur.ProxyNames

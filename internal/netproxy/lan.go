@@ -13,14 +13,14 @@ import (
 // magpie), an Ollama on the NAS — is reached directly, whatever proxy the
 // settings, the environment or the system name (#982: a Remote magpie at
 // a LAN name was asked through the Mac's proxy, which answered 502 Bad
-// Gateway, and its model list never came), unless the user turns ProxyLAN
-// on (#1139: corporate or VPN private-IP endpoints only reachable through
-// the proxy). A proxy is for reaching vendors; one elsewhere can't reach
-// the user's network, and one on this computer would only go there
-// directly itself. A provider's own proxy (With) is still taken as it is:
-// that one was set for it. The plugin host applies the same rule to
-// plugins' requests (onLAN in internal/plugin/host.js, #1572): a change
-// here is made there too.
+// Gateway, and its model list never came), unless the user configures
+// settings.NoProxy (#1139: "none" to proxy all non-loopback addresses, or a
+// custom comma-separated list of hosts, domain suffixes, and CIDRs). A proxy
+// is for reaching vendors; one elsewhere can't reach the user's network, and
+// one on this computer would only go there directly itself. A provider's own
+// proxy (With) is still taken as it is: that one was set for it. The plugin
+// host applies the same rule to plugins' requests (onLAN / matchNoProxy in
+// internal/plugin/host.js, #1572): a change here is made there too.
 
 // lanLookup resolves a name to its addresses; tests replace it.
 var lanLookup = func(ctx context.Context, host string) ([]net.IPAddr, error) {
@@ -41,8 +41,33 @@ var lanCache = struct {
 }{m: map[string]lanSeen{}}
 
 type lanSeen struct {
-	lan bool
-	at  time.Time
+	lan   bool
+	addrs []net.IPAddr
+	ok    bool
+	at    time.Time
+}
+
+func resolveLAN(host string) ([]net.IPAddr, bool) {
+	lanCache.Lock()
+	s, ok := lanCache.m[host]
+	lanCache.Unlock()
+	if ok && time.Since(s.at) < lanKeep {
+		return s.addrs, s.ok
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), lanWait)
+	addrs, err := lanLookup(ctx, host)
+	cancel()
+	good := err == nil && len(addrs) > 0
+	if !good {
+		addrs = nil
+	}
+	lanCache.Lock()
+	if len(lanCache.m) >= 256 {
+		clear(lanCache.m)
+	}
+	lanCache.m[host] = lanSeen{addrs: addrs, ok: good, at: time.Now()}
+	lanCache.Unlock()
+	return addrs, good
 }
 
 // onLAN reports whether host is on the user's own network: a private,
@@ -62,35 +87,106 @@ func onLAN(host string) bool {
 	if strings.HasSuffix(host, ".local") {
 		return true
 	}
-	lanCache.Lock()
-	s, ok := lanCache.m[host]
-	lanCache.Unlock()
-	if ok && time.Since(s.at) < lanKeep {
-		return s.lan
+	addrs, ok := resolveLAN(host)
+	if !ok {
+		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), lanWait)
-	addrs, err := lanLookup(ctx, host)
-	cancel()
-	lan := err == nil && len(addrs) > 0
 	allLoopback := true
 	for _, a := range addrs {
 		if !lanIP(a.IP) {
-			lan = false
+			return false
 		}
 		if !a.IP.IsLoopback() {
 			allLoopback = false
 		}
 	}
-	if allLoopback {
-		lan = false
+	return !allLoopback
+}
+
+// matchNoProxy reports whether host matches a comma-separated NoProxy list:
+// "*", "<local>" (dotless hostnames), CIDRs (matched against literal IPs and
+// DNS-resolved addresses with the #1139 loopback-only guard), exact hosts/IPs,
+// and ".domain" / "*.domain" / "domain" suffixes. Loopback always matches.
+func matchNoProxy(host, list string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.Trim(strings.TrimSpace(host), "[]"), "."))
+	if host == "" {
+		return false
 	}
-	lanCache.Lock()
-	if len(lanCache.m) >= 256 {
-		clear(lanCache.m)
+	if loopback(host) {
+		return true
 	}
-	lanCache.m[host] = lanSeen{lan: lan, at: time.Now()}
-	lanCache.Unlock()
-	return lan
+	ip := net.ParseIP(host)
+	var cidrs []*net.IPNet
+	for _, raw := range strings.Split(list, ",") {
+		e := strings.ToLower(strings.TrimSpace(raw))
+		if e == "" {
+			continue
+		}
+		if e == "*" {
+			return true
+		}
+		if e == "<local>" {
+			if !strings.Contains(host, ".") {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(e, "/") {
+			if _, ipNet, err := net.ParseCIDR(e); err == nil {
+				if ip != nil {
+					if ipNet.Contains(ip) {
+						return true
+					}
+				} else {
+					cidrs = append(cidrs, ipNet)
+				}
+				continue
+			}
+		}
+		if net.ParseIP(e) == nil {
+			if h, _, err := net.SplitHostPort(e); err == nil {
+				e = h
+			}
+		}
+		e = strings.TrimSuffix(strings.Trim(e, "[]"), ".")
+		if e == "" {
+			continue
+		}
+		if eIP := net.ParseIP(e); eIP != nil {
+			if ip != nil && ip.Equal(eIP) {
+				return true
+			}
+			continue
+		}
+		e = strings.TrimPrefix(strings.TrimPrefix(e, "*"), ".")
+		if e != "" && (host == e || strings.HasSuffix(host, "."+e)) {
+			return true
+		}
+	}
+	if ip != nil || len(cidrs) == 0 {
+		return false
+	}
+	addrs, ok := resolveLAN(host)
+	if !ok {
+		return false
+	}
+	allLoopback := true
+	for _, a := range addrs {
+		if !a.IP.IsLoopback() {
+			allLoopback = false
+		}
+		matched := false
+		for _, ipNet := range cidrs {
+			if ipNet.Contains(a.IP) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return !allLoopback
 }
 
 var cgnat = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}

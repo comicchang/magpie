@@ -2020,8 +2020,8 @@ func forHost(choice string) string {
 }
 
 // hostProxy is the proxy env gives a host: its *_PROXY, as netproxy.Env
-// put them there from magpie's Settings or the system's, and whether
-// private/LAN hosts go through it (settings.ProxyLAN).
+// put them there from magpie's Settings or the system's, and any explicit
+// NoProxy override (settings.NoProxy).
 func hostProxy(env []string) string {
 	var b strings.Builder
 	for _, e := range env {
@@ -2032,8 +2032,9 @@ func hostProxy(env []string) string {
 			b.WriteByte(0)
 		}
 	}
-	if settings.Shared().ProxyLAN {
-		b.WriteString("MAGPIE_PROXY_LAN=1")
+	if no := strings.TrimSpace(settings.Shared().NoProxy); no != "" {
+		b.WriteString("MAGPIE_NO_PROXY_MODE=")
+		b.WriteString(no)
 		b.WriteByte(0)
 	}
 	return b.String()
@@ -2053,7 +2054,7 @@ var (
 func proxied(hp string) bool {
 	for _, e := range strings.Split(hp, "\x00") {
 		k, v, _ := strings.Cut(e, "=")
-		if v != "" && !strings.EqualFold(k, "NO_PROXY") && !strings.EqualFold(k, "MAGPIE_PROXY_LAN") {
+		if v != "" && !strings.EqualFold(k, "NO_PROXY") && !strings.EqualFold(k, "MAGPIE_NO_PROXY_MODE") {
 			return true
 		}
 	}
@@ -2097,7 +2098,7 @@ func (h *host) proxyMoved() bool {
 // ("unable to get issuer certificate" for a chain that verifies outside
 // it, youyo.p_10001) is read beside it.
 func netLine(env []string) string {
-	keys := []string{"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "MAGPIE_PROXY_LAN",
+	keys := []string{"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "MAGPIE_NO_PROXY_MODE",
 		"NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "NODE_TLS_REJECT_UNAUTHORIZED", "SSL_CERT_FILE", "SSL_CERT_DIR"}
 	got := map[string]string{}
 	for _, e := range env {
@@ -2166,8 +2167,8 @@ func hostEnv(env []string) []string {
 			out = append(out, "MAGPIE_"+k+"="+netproxy.ForBun(v))
 		case "NO_PROXY":
 			out = append(out, "MAGPIE_"+k+"="+v)
-		case "MAGPIE_ADDR", "MAGPIE_PROXY_LAN":
-			// set below from hostAddr / settings.Shared().ProxyLAN
+		case "MAGPIE_ADDR", "MAGPIE_NO_PROXY_MODE":
+			// set below from hostAddr / settings.Shared().NoProxy
 		case "MAGPIE_EXE":
 			// this magpie's own, below
 		default:
@@ -2175,8 +2176,8 @@ func hostEnv(env []string) []string {
 		}
 	}
 	out = append(out, "MAGPIE_ADDR="+addr)
-	if settings.Shared().ProxyLAN {
-		out = append(out, "MAGPIE_PROXY_LAN=1")
+	if no := strings.TrimSpace(settings.Shared().NoProxy); no != "" {
+		out = append(out, "MAGPIE_NO_PROXY_MODE="+no)
 	}
 	// a plugin that drives an agent's interactive mode runs
 	// `$MAGPIE_EXE tui-helper` (internal/tuihelper) for its terminal

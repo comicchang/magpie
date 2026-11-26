@@ -236,11 +236,11 @@ func TestPluginLeavesTheUserNetworkDirect(t *testing.T) {
 	}
 }
 
-// #1139: when settings.ProxyLAN is on, plugin fetches (HTTP, HTTPS and
-// HTTP/2) to private/LAN addresses go through the global proxy instead of
-// bypassing it automatically, and toggling ProxyLAN restarts a running host
-// so the change takes effect without restarting magpie. Loopback stays direct.
-func TestPluginProxyLANOptOut(t *testing.T) {
+// #1139: settings.NoProxy governs plugin fetches on the Bun host too:
+//   - default ("" / Auto): private LAN IP goes direct.
+//   - "none" (Off): proxyMoved restarts the host and private LAN IP goes via proxy; loopback stays direct.
+//   - custom CIDR list: excluding the LAN IP proxies it, including <lanIP>/32 routes it direct again.
+func TestPluginNoProxyModes(t *testing.T) {
 	ip := lanAddr(t)
 	sandbox(t)
 	prev := proxyLookEvery
@@ -296,22 +296,38 @@ func TestPluginProxyLANOptOut(t *testing.T) {
 		return res.StatusCode, string(b)
 	}
 
-	// ProxyLAN off (default): private IP goes direct.
+	// Default (Auto): private IP goes direct.
 	if code, b := fetch(plain.URL + "/v1/chat/completions"); code != 200 || b != "lan HTTP/1.1 /v1/chat/completions" {
 		t.Fatalf("default direct: %d %q (asked %v)", code, b, asked())
 	}
 
-	// Turn ProxyLAN on: proxyMoved replaces the host and private IP goes via proxy.
-	if err := settings.Save(settings.Settings{ProxyLAN: true}); err != nil {
+	// Off ("none"): proxyMoved restarts the host and private IP goes via proxy.
+	if err := settings.Save(settings.Settings{NoProxy: "none"}); err != nil {
 		t.Fatal(err)
 	}
 	want := "proxy " + plain.URL + "/v1/chat/completions"
 	if code, b := fetch(plain.URL + "/v1/chat/completions"); code != 200 || b != want {
-		t.Fatalf("ProxyLAN on: got %d %q, want 200 %q (asked %v)", code, b, want, asked())
+		t.Fatalf("NoProxy=none: got %d %q, want 200 %q (asked %v)", code, b, want, asked())
 	}
-	// Loopback still stays direct even with ProxyLAN on.
+	// Loopback still stays direct even with NoProxy=none.
 	_, port, _ := net.SplitHostPort(local.Listener.Addr().String())
 	if code, b := fetch("http://localhost.:" + port + "/v1/chat/completions"); code != 200 || b != "lan HTTP/1.1 /v1/chat/completions" {
-		t.Fatalf("loopback with ProxyLAN on: got %d %q, want direct (asked %v)", code, b, asked())
+		t.Fatalf("loopback with NoProxy=none: got %d %q, want direct (asked %v)", code, b, asked())
+	}
+
+	// Custom list not covering this LAN IP: still routed through proxy.
+	if err := settings.Save(settings.Settings{NoProxy: "198.51.100.0/24, *.local"}); err != nil {
+		t.Fatal(err)
+	}
+	if code, b := fetch(plain.URL + "/v1/chat/completions"); code != 200 || b != want {
+		t.Fatalf("custom excluding LAN IP: got %d %q, want 200 %q (asked %v)", code, b, want, asked())
+	}
+
+	// Custom CIDR covering this LAN IP: routed direct again.
+	if err := settings.Save(settings.Settings{NoProxy: ip.String() + "/32, *.local"}); err != nil {
+		t.Fatal(err)
+	}
+	if code, b := fetch(plain.URL + "/v1/chat/completions"); code != 200 || b != "lan HTTP/1.1 /v1/chat/completions" {
+		t.Fatalf("custom covering LAN IP: got %d %q, want direct (asked %v)", code, b, asked())
 	}
 }

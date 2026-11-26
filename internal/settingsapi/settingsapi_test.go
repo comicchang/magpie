@@ -423,24 +423,31 @@ func TestRedactModelDirIsNotASettingsSave(t *testing.T) {
 	}
 }
 
-func TestProxyLANKeptUnlessSent(t *testing.T) {
+func TestNoProxyKeptUnlessSentAndRemembersCustom(t *testing.T) {
 	home(t)
-	if _, _, err := Apply([]byte(`{"proxyLAN":true}`), false); err != nil {
+	const custom = "192.168.0.0/16, *.local"
+	if _, _, err := Apply([]byte(`{"noProxy":"`+custom+`"}`), false); err != nil {
 		t.Fatal(err)
 	}
-	if !settings.Load().ProxyLAN {
-		t.Fatal("proxyLAN did not save")
+	if s := settings.Load(); s.NoProxy != custom || s.NoProxyCustom != custom {
+		t.Fatalf("custom save: %q / %q", s.NoProxy, s.NoProxyCustom)
 	}
 	if _, _, err := Apply([]byte(`{"theme":"dark"}`), false); err != nil {
 		t.Fatal(err)
 	}
-	if !settings.Load().ProxyLAN {
-		t.Fatal("proxyLAN was cleared by a save that did not send it")
+	if s := settings.Load(); s.NoProxy != custom || s.NoProxyCustom != custom {
+		t.Fatalf("omitted save cleared noProxy: %q / %q", s.NoProxy, s.NoProxyCustom)
 	}
-	if _, _, err := Apply([]byte(`{"proxyLAN":false}`), false); err != nil {
+	if _, _, err := Apply([]byte(`{"noProxy":"none","noProxyCustom":"ignored.example"}`), false); err != nil {
 		t.Fatal(err)
 	}
-	if settings.Load().ProxyLAN {
-		t.Fatal("proxyLAN did not turn off")
+	if s := settings.Load(); s.NoProxy != "none" || s.NoProxyCustom != custom {
+		t.Fatalf("switch to none: %q / %q", s.NoProxy, s.NoProxyCustom)
+	}
+	if _, _, err := Apply([]byte(`{"noProxy":""}`), false); err != nil {
+		t.Fatal(err)
+	}
+	if s := settings.Load(); s.NoProxy != "" || s.NoProxyCustom != custom {
+		t.Fatalf("switch to auto: %q / %q", s.NoProxy, s.NoProxyCustom)
 	}
 }

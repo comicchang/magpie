@@ -42,6 +42,10 @@ func fromShell(u *url.URL) *url.URL {
 	if noProxy(u.Hostname(), shellOf("NO_PROXY", "no_proxy")) {
 		return nil
 	}
+	return fromShellRaw(u)
+}
+
+func fromShellRaw(u *url.URL) *url.URL {
 	var raw string
 	switch u.Scheme {
 	case "https", "wss":

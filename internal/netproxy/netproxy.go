@@ -73,8 +73,8 @@ func HTTP2Health() *http.HTTP2Config {
 }
 
 // Func is an http.Transport Proxy function: the proxy the request's
-// context names (With), or else the global one, which a host on the
-// user's own network goes around (onLAN).
+// context names (With), or else the global one, subject to settings.NoProxy
+// (by default, a host on the user's own network goes around it via onLAN).
 func Func(req *http.Request) (*url.URL, error) {
 	p, _, err := ForRequest(req)
 	return p, err
@@ -93,10 +93,21 @@ func ForRequest(req *http.Request) (p *url.URL, configured bool, err error) {
 		p, err := forChoice(c)
 		return p, p != nil, err
 	}
-	c := strings.TrimSpace(settings.Shared().Proxy)
-	p, err = forURL(req.URL, c)
-	if p != nil && !settings.Shared().ProxyLAN && onLAN(req.URL.Hostname()) {
-		return nil, false, nil
+	s := settings.Shared()
+	c := strings.TrimSpace(s.Proxy)
+	no := strings.TrimSpace(s.NoProxy)
+	ignoreBypass := false
+	if no == "" {
+		p, err = forURL(req.URL, c, false)
+		if p != nil && onLAN(req.URL.Hostname()) {
+			return nil, false, nil
+		}
+	} else {
+		if !strings.EqualFold(no, "none") && matchNoProxy(req.URL.Hostname(), no) {
+			return nil, false, nil
+		}
+		ignoreBypass = true
+		p, err = forURL(req.URL, c, true)
 	}
 	if p == nil {
 		return nil, false, err
@@ -104,7 +115,7 @@ func ForRequest(req *http.Request) (p *url.URL, configured bool, err error) {
 	if c != "" {
 		return p, true, err
 	}
-	ep, _ := fromEnv(req.URL)
+	ep, _ := fromEnvWithBypass(req.URL, ignoreBypass)
 	return p, ep != nil, err
 }
 
@@ -335,16 +346,16 @@ func (d *dispatch) send(req *http.Request) (*http.Response, error) {
 func Watch() func() bool {
 	var mu sync.Mutex
 	var proxy string
-	var proxyLAN bool
+	var noProxy string
 	var seen bool
 	return func() bool {
 		// Shared, not Load: this runs on every request
 		s := settings.Shared()
-		now, nowLAN := Resolve(s.Proxy), s.ProxyLAN
+		now, nowNo := Resolve(s.Proxy), strings.TrimSpace(s.NoProxy)
 		mu.Lock()
 		defer mu.Unlock()
-		moved := seen && (proxy != now || proxyLAN != nowLAN)
-		proxy, proxyLAN, seen = now, nowLAN, true
+		moved := seen && (proxy != now || noProxy != nowNo)
+		proxy, noProxy, seen = now, nowNo, true
 		return moved
 	}
 }
@@ -445,10 +456,10 @@ func (d *dispatch) CloseIdleConnections() {
 
 // For is the proxy a request to u goes through; nil means direct.
 func For(u *url.URL) (*url.URL, error) {
-	return forURL(u, strings.TrimSpace(settings.Shared().Proxy))
+	return forURL(u, strings.TrimSpace(settings.Shared().Proxy), false)
 }
 
-func forURL(u *url.URL, s string) (*url.URL, error) {
+func forURL(u *url.URL, s string, ignoreBypass bool) (*url.URL, error) {
 	switch s {
 	case "direct":
 		return nil, nil
@@ -456,14 +467,17 @@ func forURL(u *url.URL, s string) (*url.URL, error) {
 	default:
 		return Parse(s)
 	}
-	if p, err := fromEnv(u); p != nil || err != nil {
+	if p, err := fromEnvWithBypass(u, ignoreBypass); p != nil || err != nil {
 		return p, err
 	}
 	sys, _ := liveSystem()
 	if sys.URL == "" {
+		if ignoreBypass {
+			return fromShellRaw(u), nil
+		}
 		return fromShell(u), nil
 	}
-	if bypassed(u.Hostname(), sys.Bypass) {
+	if !ignoreBypass && bypassed(u.Hostname(), sys.Bypass) {
 		return nil, nil
 	}
 	return Parse(sys.URL)
@@ -488,8 +502,11 @@ func EnvWith(choice string, env []string) []string {
 	var p string
 	var bypass []string
 	s := strings.TrimSpace(choice)
+	overrideNo := ""
 	if s == "" {
-		s = strings.TrimSpace(settings.Shared().Proxy)
+		sh := settings.Shared()
+		s = strings.TrimSpace(sh.Proxy)
+		overrideNo = strings.TrimSpace(sh.NoProxy)
 	}
 	if settings.IsProxyRef(s) {
 		// a saved proxy that is gone: the CLI goes nowhere, not direct
@@ -504,6 +521,9 @@ func EnvWith(choice string, env []string) []string {
 		for _, e := range env {
 			k, v, _ := strings.Cut(e, "=")
 			if proxyVar(k) && !strings.EqualFold(k, "NO_PROXY") && strings.TrimSpace(v) != "" {
+				if overrideNo != "" {
+					return replaceNoProxy(env, customBypass(overrideNo))
+				}
 				return env
 			}
 		}
@@ -521,7 +541,46 @@ func EnvWith(choice string, env []string) []string {
 		}
 		p = u.String()
 	}
+	if overrideNo != "" {
+		bypass = customBypass(overrideNo)
+	}
 	return withProxy(env, p, bypass)
+}
+
+func customBypass(no string) []string {
+	if strings.EqualFold(no, "none") {
+		return nil
+	}
+	var out []string
+	for _, e := range strings.Split(no, ",") {
+		if e = strings.TrimSpace(e); e != "" {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func replaceNoProxy(env []string, bypass []string) []string {
+	out := make([]string, 0, len(env)+2)
+	for _, e := range env {
+		if k, _, _ := strings.Cut(e, "="); !strings.EqualFold(k, "NO_PROXY") {
+			out = append(out, e)
+		}
+	}
+	nos := joinNoProxy(bypass)
+	return append(out, "NO_PROXY="+nos, "no_proxy="+nos)
+}
+
+func joinNoProxy(bypass []string) string {
+	no := []string{"localhost", "127.0.0.1", "::1"}
+	for _, b := range bypass {
+		switch b = strings.TrimPrefix(strings.TrimSpace(b), "*"); b {
+		case "", "<local>":
+		default:
+			no = append(no, b)
+		}
+	}
+	return strings.Join(no, ",")
 }
 
 func proxyVar(k string) bool {
@@ -544,15 +603,7 @@ func withProxy(env []string, p string, bypass []string) []string {
 	if p == "" {
 		return out
 	}
-	no := []string{"localhost", "127.0.0.1", "::1"}
-	for _, b := range bypass {
-		switch b = strings.TrimPrefix(strings.TrimSpace(b), "*"); b {
-		case "", "<local>":
-		default:
-			no = append(no, b)
-		}
-	}
-	nos := strings.Join(no, ",")
+	nos := joinNoProxy(bypass)
 	return append(out, "HTTPS_PROXY="+p, "https_proxy="+p, "HTTP_PROXY="+p, "http_proxy="+p,
 		"ALL_PROXY="+p, "all_proxy="+p, "NO_PROXY="+nos, "no_proxy="+nos)
 }
@@ -657,14 +708,34 @@ func sshShown(ref string) string {
 // and magpie, its updates among its requests, too). NO_PROXY is kept for
 // it as well.
 func fromEnv(u *url.URL) (*url.URL, error) {
-	if p, err := http.ProxyFromEnvironment(&http.Request{URL: u}); p != nil || err != nil {
-		return p, err
+	return fromEnvWithBypass(u, false)
+}
+
+func fromEnvWithBypass(u *url.URL, ignoreBypass bool) (*url.URL, error) {
+	if !ignoreBypass {
+		if p, err := http.ProxyFromEnvironment(&http.Request{URL: u}); p != nil || err != nil {
+			return p, err
+		}
+		all := envOf("ALL_PROXY", "all_proxy")
+		if all == "" || noProxy(u.Hostname(), envOf("NO_PROXY", "no_proxy")) {
+			return nil, nil
+		}
+		return Parse(all)
 	}
-	all := envOf("ALL_PROXY", "all_proxy")
-	if all == "" || noProxy(u.Hostname(), envOf("NO_PROXY", "no_proxy")) {
+	var raw string
+	switch u.Scheme {
+	case "https", "wss":
+		raw = envOf("HTTPS_PROXY", "https_proxy")
+	default:
+		raw = envOf("HTTP_PROXY", "http_proxy")
+	}
+	if raw == "" {
+		raw = envOf("ALL_PROXY", "all_proxy")
+	}
+	if raw == "" {
 		return nil, nil
 	}
-	return Parse(all)
+	return Parse(raw)
 }
 
 func envOf(keys ...string) string {

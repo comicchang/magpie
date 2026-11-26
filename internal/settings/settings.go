@@ -182,15 +182,18 @@ type Settings struct {
 	// Save sets it from Proxy, and it is stored as Proxy is. This
 	// computer's own (KeepOwn), as Proxy is.
 	ProxyCustom string `json:"proxyCustom,omitempty"`
-	// ProxyLAN sends hosts on private, link-local, .local and CGNAT
-	// addresses through the global proxy instead of bypassing it
-	// automatically (netproxy.onLAN, #1139). Off by default so a Remote
-	// magpie or NAS on the user's own network stays direct (#982); turn on
-	// when private-IP endpoints (such as corporate or VPN relays on 10/8
-	// or 172.16/12) are only reachable through the configured proxy.
-	// Loopback (localhost, 127.0.0.0/8, ::1) is still never proxied. This
+	// NoProxy controls which hosts bypass the global proxy (#1139):
+	// "" (Auto) bypasses local/private networks automatically (netproxy.onLAN,
+	// #982) and follows environment/system bypass rules; "none" (Off) keeps
+	// only loopback direct so private/LAN and public addresses all go through
+	// the proxy; any other comma-separated list of hosts, domain suffixes,
+	// and CIDRs (Custom) bypasses only those entries (plus loopback). This
 	// computer's own (KeepOwn), as Proxy is.
-	ProxyLAN bool `json:"proxyLAN,omitempty"`
+	NoProxy string `json:"noProxy,omitempty"`
+	// NoProxyCustom is the last custom NoProxy list the user saved, kept
+	// while NoProxy is "" or "none" so choosing Custom again brings it back.
+	// Save sets it from NoProxy. This computer's own (KeepOwn).
+	NoProxyCustom string `json:"noProxyCustom,omitempty"`
 	// PluginProxy is the proxy magpie downloads plugins through: the
 	// plugins list, npm's registry, GitHub, the plugins repo's dist
 	// branch, Bun's own download, and bun add, update and git clone
@@ -2000,7 +2003,7 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.Window, s.Proxy, s.Port, s.Dock, s.DockWindow, s.Lightweight = cur.Window, cur.Proxy, cur.Port, cur.Dock, cur.DockWindow, cur.Lightweight
 	s.GPURendering = cur.GPURendering
 	s.DockNever, s.DockSettled = cur.DockNever, cur.DockSettled
-	s.ProxyCustom, s.ProxyLAN, s.Proxies, s.ProxyNames = cur.ProxyCustom, cur.ProxyLAN, cur.Proxies, cur.ProxyNames
+	s.ProxyCustom, s.NoProxy, s.NoProxyCustom, s.Proxies, s.ProxyNames = cur.ProxyCustom, cur.NoProxy, cur.NoProxyCustom, cur.Proxies, cur.ProxyNames
 	s.PluginProxy, s.PluginProxyCustom = cur.PluginProxy, cur.PluginProxyCustom
 	s.UpdateProxy, s.UpdateProxyCustom = cur.UpdateProxy, cur.UpdateProxyCustom
 	s.UpdateSource = cur.UpdateSource
@@ -2961,6 +2964,12 @@ func saveOwn(s Settings, recording, reads bool) error {
 	}
 	if s.Proxy != "" && s.Proxy != "direct" && !IsProxyRef(s.Proxy) {
 		s.ProxyCustom = s.Proxy
+	}
+	s.NoProxy = strings.TrimSpace(s.NoProxy)
+	if strings.EqualFold(s.NoProxy, "none") {
+		s.NoProxy = "none"
+	} else if s.NoProxy != "" {
+		s.NoProxyCustom = s.NoProxy
 	}
 	s.PluginProxy = strings.TrimSpace(s.PluginProxy)
 	if err := CheckProxyIn(s.PluginProxy, s.Proxies); err != nil {

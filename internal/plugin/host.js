@@ -448,7 +448,7 @@ const globalProxy = {
     .map((s) => s.trim().toLowerCase().replace(/^\*?\./, ""))
     .filter(Boolean),
 }
-const proxyLAN = process.env.MAGPIE_PROXY_LAN === "1"
+const noProxyMode = (process.env.MAGPIE_NO_PROXY_MODE || "").trim()
 
 function hostOf(input) {
   try {
@@ -518,40 +518,128 @@ function loopbackIP(s) {
   return b.every((x, i) => x === (i === 15 ? 1 : 0))
 }
 
+// resolveLAN resolves host to its IP addresses with lanWait / lanKeep cache.
+function resolveLAN(host) {
+  const seen = lanSeen.get(host)
+  if (seen && Date.now() - seen.at < lanKeep) return seen.addrs
+  let timer
+  const addrs = Promise.race([
+    dns.promises.lookup(host, { all: true, verbatim: true }).then(
+      (as) => as.map((a) => a.address),
+      () => [],
+    ),
+    new Promise((r) => (timer = setTimeout(() => r([]), lanWait))),
+  ]).finally(() => clearTimeout(timer))
+  if (lanSeen.size >= 256) lanSeen.clear()
+  lanSeen.set(host, { addrs, at: Date.now() })
+  return addrs
+}
+
+// cidrContains reports whether ipStr falls within cidr (IPv4 or IPv6).
+function cidrContains(ipStr, cidr) {
+  const slash = cidr.indexOf("/")
+  if (slash < 0) return false
+  const netStr = cidr.slice(0, slash)
+  const bits = Number(cidr.slice(slash + 1))
+  const v4Net = net.isIPv4(netStr)
+  const v6Net = net.isIPv6(netStr)
+  if (!v4Net && !v6Net) return false
+  const maxBits = v4Net ? 32 : 128
+  if (!Number.isInteger(bits) || bits < 0 || bits > maxBits) return false
+  const ib = ipBytes(ipStr)
+  const nb = ipBytes(netStr)
+  if (!ib || !nb) return false
+  const ibV4 = ib.slice(0, 10).every((x) => x === 0) && ib[10] === 0xff && ib[11] === 0xff
+  if (v4Net !== ibV4) return false
+  const start = v4Net ? 12 : 0
+  let rem = bits
+  for (let i = start; i < 16 && rem > 0; i++) {
+    const take = Math.min(8, rem)
+    const mask = (0xff << (8 - take)) & 0xff
+    if ((ib[i] & mask) !== (nb[i] & mask)) return false
+    rem -= take
+  }
+  return true
+}
+
 // onLAN is netproxy.onLAN: whether host is on the user's own network — an
 // address lanIP takes, a .local name, or a name every address of which is
 // one of those and not solely loopback (#1139). A name that doesn't resolve
 // here (in lanWait) is not: the proxy is what reaches it.
-function onLAN(host) {
+async function onLAN(host) {
   host = host.toLowerCase().replace(/\.$/, "")
-  if (!host) return Promise.resolve(false)
-  if (net.isIP(host)) return Promise.resolve(lanIP(host))
-  if (host.endsWith(".local")) return Promise.resolve(true)
-  const seen = lanSeen.get(host)
-  if (seen && Date.now() - seen.at < lanKeep) return seen.lan
-  let timer
-  const lan = Promise.race([
-    dns.promises.lookup(host, { all: true, verbatim: true }).then(
-      (as) => as.length > 0 && as.every((a) => lanIP(a.address)) && as.some((a) => !loopbackIP(a.address)),
-      () => false,
-    ),
-    new Promise((r) => (timer = setTimeout(() => r(false), lanWait))),
-  ]).finally(() => clearTimeout(timer))
-  if (lanSeen.size >= 256) lanSeen.clear()
-  lanSeen.set(host, { lan, at: Date.now() })
-  return lan
+  if (!host) return false
+  if (net.isIP(host)) return lanIP(host)
+  if (host.endsWith(".local")) return true
+  const addrs = await resolveLAN(host)
+  return addrs.length > 0 && addrs.every((a) => lanIP(a)) && addrs.some((a) => !loopbackIP(a))
+}
+
+// matchNoProxy mirrors netproxy.matchNoProxy: "*", "<local>", CIDRs (matched
+// against literal IPs and DNS-resolved addresses with the #1139 loopback-only
+// guard), exact hosts/IPs, and ".domain" / "*.domain" / "domain" suffixes.
+async function matchNoProxy(host, list) {
+  host = host.trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "")
+  if (!host) return false
+  if (loopback(host)) return true
+  const isIP = net.isIP(host) !== 0
+  const cidrs = []
+  for (const raw of list.split(",")) {
+    let e = raw.trim().toLowerCase()
+    if (!e) continue
+    if (e === "*") return true
+    if (e === "<local>") {
+      if (!host.includes(".")) return true
+      continue
+    }
+    if (e.includes("/")) {
+      if (isIP) {
+        if (cidrContains(host, e)) return true
+      } else {
+        cidrs.push(e)
+      }
+      continue
+    }
+    if (!net.isIP(e)) {
+      const m = e.match(/^\[([^\]]+)\]:\d+$/)
+      if (m) e = m[1]
+      else if (e.indexOf(":") === e.lastIndexOf(":") && e.includes(":")) e = e.slice(0, e.lastIndexOf(":"))
+    }
+    e = e.replace(/^\[|\]$/g, "").replace(/\.$/, "")
+    if (!e) continue
+    if (net.isIP(e)) {
+      if (isIP) {
+        const a = ipBytes(host)
+        const b = ipBytes(e)
+        if (a && b && a.every((v, i) => v === b[i])) return true
+      }
+      continue
+    }
+    e = e.replace(/^\*?\.+/, "")
+    if (e && (host === e || host.endsWith("." + e))) return true
+  }
+  if (isIP || cidrs.length === 0) return false
+  const addrs = await resolveLAN(host)
+  return addrs.length > 0 && addrs.some((a) => !loopbackIP(a)) && addrs.every((a) => cidrs.some((c) => cidrContains(a, c)))
+}
+
+// bypassGlobal reports whether host should bypass the global proxy under
+// MAGPIE_NO_PROXY_MODE ("" = Auto/onLAN, "none" = Off, else custom list).
+function bypassGlobal(host) {
+  if (!noProxyMode) return onLAN(host)
+  if (noProxyMode.toLowerCase() === "none") return Promise.resolve(false)
+  return matchNoProxy(host, noProxyMode)
 }
 
 // proxyOf is the proxy a request to input goes through, "" for none, and
-// whether it is the global one, which a host on the user's own network
-// goes around (proxyFor).
+// whether it is the global one, which bypassGlobal governs (proxyFor).
 function proxyOf(input) {
   const u = hostOf(input)
   if (!u || loopback(u.host)) return { p: "" }
   const own = via.getStore()
   if (own === "direct") return { p: "" }
   if (own) return { p: own }
-  if (globalProxy.no.some((n) => n === "*" || u.host === n || u.host.endsWith("." + n))) return { p: "" }
+  if (!noProxyMode && globalProxy.no.some((n) => n === "*" || u.host === n || u.host.endsWith("." + n))) return { p: "" }
   const p = u.protocol === "https:" ? globalProxy.https : u.protocol === "http:" ? globalProxy.http : ""
   return { p, global: !!p, host: u.host }
 }
@@ -559,7 +647,7 @@ function proxyOf(input) {
 // proxyFor is the proxy a fetch of input goes through, "" for none.
 async function proxyFor(input) {
   const { p, global, host } = proxyOf(input)
-  return global && !proxyLAN && (await onLAN(host)) ? "" : p
+  return global && (await bypassGlobal(host)) ? "" : p
 }
 
 // reach is what a check's fetches came to: whether one got an answer, and
@@ -842,7 +930,7 @@ http2.connect = function connect(authority, options, listener) {
   const port = Number(u.port || (u.protocol === "http:" ? 80 : 443))
   // the session is returned now, and its connection made once it is known
   // whether host is on the user's own network (direct) or not (the proxy)
-  const raw = tunnel(global && !proxyLAN ? onLAN(host).then((lan) => (lan ? "" : p)) : p, host, port)
+  const raw = tunnel(global ? bypassGlobal(host).then((skip) => (skip ? "" : p)) : p, host, port)
   const createConnection = () =>
     u.protocol === "http:" ? raw : tls.connect({ ...options, socket: raw, servername: options?.servername || (net.isIP(host) ? undefined : host), ALPNProtocols: ["h2"] })
   const session = h2connect.call(this, authority, { ...options, createConnection }, listener)
